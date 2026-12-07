@@ -9,6 +9,8 @@ from strategy import (
     choose_action,
     destination,
     flood_region,
+    _opponent_locations,
+    _resolve_joint_moves,
 )
 
 
@@ -81,6 +83,18 @@ class BombTests(unittest.TestCase):
         state = make_state(pos=(4, 4), opp=(8, 8), obstacles=())
         self.assertTrue(can_escape_bomb(state, (4, 4), 2))
 
+    def test_escape_requires_no_more_than_countdown_moves(self):
+        open_cells = {(4, 4), (4, 3), (4, 2)}
+        obstacles = {
+            (r, c)
+            for r in range(9)
+            for c in range(9)
+            if (r, c) not in open_cells
+        }
+        state = make_state(pos=(4, 4), opp=None, obstacles=obstacles)
+        self.assertFalse(can_escape_bomb(state, (4, 4), 1))
+        self.assertTrue(can_escape_bomb(state, (4, 4), 2))
+
     def test_bomb_placement_is_only_considered_with_bomb(self):
         state = make_state(pos=(4, 4), opp=(8, 8), has_bomb=True)
         action = choose_action(state, {})
@@ -119,6 +133,13 @@ class FallbackTests(unittest.TestCase):
         if action.kind == "MOVE":
             self.assertIn(action.dir, state.board.legal_moves())
 
+    def test_expired_budget_returns_first_legal_move(self):
+        state = make_state(pos=(4, 4), opp=(8, 8))
+        expected = state.board.legal_moves()[0]
+        action = choose_action(state, {}, deadline_ms=0)
+        self.assertEqual(action.kind, "MOVE")
+        self.assertEqual(action.dir, expected)
+
     def test_no_legal_move_returns_official_fallback(self):
         state = make_state(
             pos=(0, 0),
@@ -132,22 +153,59 @@ class FallbackTests(unittest.TestCase):
 
 class SimultaneousResolverTests(unittest.TestCase):
     def test_same_destination_collision_is_not_one_player_first(self):
-        # Independent minmove case: both positions one step apart and both target (4,4).
-        left = (4, 3)
-        right = (4, 5)
-        dest = (4, 4)
-        blocked = set()
-        left_would_move = dest not in blocked
-        right_would_move = dest not in blocked
-        collision = left_would_move and right_would_move
-        self.assertTrue(collision)
-        self.assertEqual(dest, (4, 4))
+        state = make_state(pos=(4, 3), opp=(4, 5))
+        own_pos, opp_pos, blocked = _resolve_joint_moves(
+            state,
+            own_dest=(4, 4),
+            opponent_start=(4, 5),
+            opponent_dest=(4, 4),
+        )
+        self.assertEqual(own_pos, (4, 3))
+        self.assertEqual(opp_pos, (4, 5))
+        self.assertIn((4, 4), blocked)
+        self.assertNotIn((4, 3), blocked)
+        self.assertIn((4, 5), blocked)
 
-    def test_pickup_destroyed_by_centre_collision(self):
-        collisions = {(4, 4)}
-        pickup = (4, 4)
-        self.assertIn(pickup, collisions)
+    def test_centre_collision_does_not_collect_pickup(self):
+        state = make_state(pos=(3, 4), opp=(5, 4), pickup=True)
+        own_pos, opp_pos, blocked = _resolve_joint_moves(
+            state,
+            own_dest=(4, 4),
+            opponent_start=(5, 4),
+            opponent_dest=(4, 4),
+        )
+        self.assertEqual((own_pos, opp_pos), ((3, 4), (5, 4)))
+        self.assertIn((4, 4), blocked)
+        self.assertNotEqual(own_pos, (4, 4))
+        self.assertNotEqual(opp_pos, (4, 4))
 
+    def test_successful_joint_moves_trail_both_departure_cells(self):
+        state = make_state(pos=(4, 3), opp=(4, 5))
+        _, _, blocked = _resolve_joint_moves(
+            state,
+            own_dest=(3, 3),
+            opponent_start=(4, 5),
+            opponent_dest=(3, 5),
+        )
+        self.assertIn((4, 3), blocked)
+        self.assertIn((4, 5), blocked)
+        self.assertNotIn((3, 3), blocked)
+        self.assertIn((3, 5), blocked)
+
+
+class BeliefTests(unittest.TestCase):
+    def test_hidden_opponent_belief_is_current_step_not_stale_cell(self):
+        state = make_state(pos=(4, 4), opp=None, t=3)
+        state.board.opp_last_seen = (0, 0)
+        state.board.visited_vision.clear()
+        state.board.mark_vision(state.pos)
+        belief = _opponent_locations(
+            state,
+            {"opp_start": (0, 0), "opp_last_seen_turn": 2},
+        )
+        self.assertNotIn((0, 0), belief)
+        self.assertTrue(belief)
+        self.assertTrue(all(not state.board.in_vision(*cell) for cell in belief))
 
 if __name__ == "__main__":
     unittest.main()

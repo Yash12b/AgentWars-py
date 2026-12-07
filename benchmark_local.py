@@ -6,11 +6,15 @@ import random
 import time
 from statistics import median
 
-from client import BoardState, PlacedBomb, TurnState, move
-from strategy import choose_action, flood_region, neighbours
+from client import BoardState, TurnState
+from strategy import choose_action, flood_region
 
-STARTS = ((4, 2), (4, 6), (2, 4), (6, 4))
-DIRS = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")
+START_PAIRS = (
+    ((4, 3), (4, 5)),
+    ((3, 4), (5, 4)),
+    ((3, 3), (5, 5)),
+    ((3, 5), (5, 3)),
+)
 
 
 def add_trail(pos, trails):
@@ -38,11 +42,11 @@ def dest(pos, direction):
     return nxt if 0 <= nxt[0] < 9 and 0 <= nxt[1] < 9 else None
 
 
-def greedy_direction(pos, opp_pos, obstacles, trails, rng):
+def greedy_direction(pos, other_pos, obstacles, trails, rng):
     board = BoardState(
         size=9,
         pos=pos,
-        opp=opp_pos,
+        opp=other_pos,
         obstacles=set(obstacles),
         trails=set(trails),
     )
@@ -52,7 +56,7 @@ def greedy_direction(pos, opp_pos, obstacles, trails, rng):
     scored = []
     for direction in dirs:
         nxt = dest(pos, direction)
-        blocked = set(obstacles) | set(trails) | {pos}
+        blocked = set(obstacles) | set(trails) | {pos, other_pos}
         region = flood_region(nxt, blocked)
         scored.append((len(region), rng.random(), direction))
     return max(scored)[2]
@@ -84,10 +88,12 @@ def make_state(pos, opp_pos, obstacles, trails, t):
 
 def play_match(seed, opponent_name):
     rng = random.Random(seed)
-    start_a = rng.choice(STARTS)
-    start_b = rng.choice([p for p in STARTS if p != start_a])
+    start_a, start_b = rng.choice(START_PAIRS)
+    if rng.randrange(2):
+        start_a, start_b = start_b, start_a
     obstacles = set()
-    while len(obstacles) < rng.randint(2, 6):
+    obstacle_count = rng.randint(2, 6)
+    while len(obstacles) < obstacle_count:
         candidate = (rng.randrange(9), rng.randrange(9))
         if candidate not in (start_a, start_b, (4, 4)):
             obstacles.add(candidate)
@@ -97,9 +103,6 @@ def play_match(seed, opponent_name):
     illegal = 0
 
     for t in range(1, 81):
-        if pos_a in trails or pos_b in trails:
-            pass
-
         legal_a = legal_moves(pos_a, pos_b, obstacles, trails)
         legal_b = legal_moves(pos_b, pos_a, obstacles, trails)
         if not legal_a and not legal_b:

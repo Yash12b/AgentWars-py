@@ -8,14 +8,12 @@ from __future__ import annotations
 
 import time
 from collections import deque
-from typing import Iterable, Sequence
+from typing import Sequence
 
 from client import (
     Action,
-    BOMB_COUNTDOWNS,
     CENTRE,
     DIR_DELTAS,
-    DIRECTIONS,
     Coord,
     Direction,
     TurnState,
@@ -129,43 +127,59 @@ def _opponent_locations(state: TurnState, match_state: dict) -> list[Coord]:
         last = match_state.get("opp_start")
     if last is None:
         return []
-    elapsed = max(1, state.t - int(match_state.get("opp_last_seen_turn", state.t)))
-    reachable: set[Coord] = {last}
+    elapsed = max(1, state.t - int(match_state.get("opp_last_seen_turn", 0)))
     blocked = _blocked_for_position(state)
     blocked.discard(last)
-    for _ in range(min(elapsed + 2, 6)):
-        frontier: set[Coord] = set()
-        for cur in reachable:
-            for nxt in neighbours(cur):
-                if nxt not in blocked:
-                    frontier.add(nxt)
-        reachable |= frontier
-    reachable.discard(state.pos)
+    reachable: set[Coord] = {last}
+    if elapsed > 10:
+        reachable = {
+            (r, c)
+            for r in range(state.board.size)
+            for c in range(state.board.size)
+            if (r, c) not in blocked and not state.board.in_vision(r, c)
+        }
+    else:
+        for _ in range(elapsed):
+            frontier: set[Coord] = set()
+            for cur in reachable:
+                for nxt in neighbours(cur, state.board.size):
+                    if nxt not in blocked and nxt != cur:
+                        frontier.add(nxt)
+            reachable = frontier
+            if not reachable:
+                break
+
+    # A hidden opponent cannot currently occupy any cell in our vision window.
+    reachable = {
+        cell for cell in reachable
+        if not state.board.in_vision(*cell) and cell != state.pos
+    }
+    if not reachable:
+        return []
     return sorted(reachable)
 
 
 def _opponent_actions(
     state: TurnState,
     opponent_pos: Coord,
-    belief: Sequence[Coord],
 ) -> list[tuple[Coord, float]]:
     board = state.board
     blocked = set(board.obstacles) | set(board.trails)
     if state.placed is not None:
         blocked.add(state.placed.pos)
-    blocked.discard(opponent_pos)
     blocked.add(state.pos)
+    blocked.discard(opponent_pos)
 
     actions: list[tuple[Coord, float]] = []
-    for nxt in neighbours(opponent_pos):
+    for nxt in neighbours(opponent_pos, board.size):
         if nxt in blocked:
             continue
-        region = flood_region(nxt, blocked | {opponent_pos})
+        region = flood_region(nxt, blocked | {opponent_pos}, board.size)
         mobility = len(region)
         actions.append((nxt, float(mobility)))
 
     if not actions:
-        return [(opponent_pos, 1.0)]
+        return []
 
     max_mobility = max(score for _, score in actions)
     weighted: list[tuple[Coord, float]] = []
@@ -174,11 +188,65 @@ def _opponent_actions(
         if pos == CENTRE and state.pickup:
             weight += 1.0
         weighted.append((pos, weight))
+    weight_sum = sum(weight for _, weight in weighted)
+    return [(pos, weight / weight_sum) for pos, weight in weighted]
 
-    if belief:
-        scale = 1.0 / len(belief)
-        return [(pos, weight * scale) for pos, weight in weighted]
-    return weighted
+
+def _resolve_joint_moves(
+    state: TurnState,
+    own_dest: Coord,
+    opponent_start: Coord,
+    opponent_dest: Coord,
+) -> tuple[Coord, Coord, set[Coord]]:
+    blocked = set(state.board.obstacles) | set(state.board.trails)
+    if state.placed is not None:
+        blocked.add(state.placed.pos)
+
+    if own_dest == opponent_dest:
+        blocked.add(own_dest)
+        blocked.add(opponent_start)
+        return state.pos, opponent_start, blocked
+
+    blocked.add(state.pos)
+    blocked.add(opponent_start)
+    blocked.add(opponent_dest)
+    return own_dest, opponent_dest, blocked
+
+
+def _joint_score(
+    state: TurnState,
+    own_dest: Coord,
+    opponent_start: Coord,
+    opponent_dest: Coord,
+) -> float:
+    own_pos, opp_pos, blocked = _resolve_joint_moves(
+        state,
+        own_dest,
+        opponent_start,
+        opponent_dest,
+    )
+
+    region = flood_region(own_pos, blocked, state.board.size)
+    mobility = sum(
+        1 for cell in neighbours(own_pos, state.board.size)
+        if cell not in blocked
+    )
+    ours, opps, contested = voronoi(own_pos, opp_pos, blocked)
+    centre_distance = abs(own_pos[0] - 4) + abs(own_pos[1] - 4)
+    pickup = 18.0 - 2.5 * centre_distance if state.pickup else 0.0
+    if own_pos == CENTRE and state.pickup:
+        pickup += 100.0
+    if state.placed is not None and own_pos in blast_cells(state.placed.pos):
+        pickup -= 40.0
+
+    return (
+        3.0 * len(region)
+        + 8.0 * mobility
+        + 2.0 * ours
+        - 1.5 * opps
+        + 0.5 * contested
+        + pickup
+    )
 
 
 def blast_cells(pos: Coord) -> set[Coord]:
@@ -198,21 +266,15 @@ def can_escape_bomb(
     blast = blast_cells(bomb_pos)
     blocked = set(state.board.obstacles) | set(state.board.trails)
     blocked.add(bomb_pos)
+    if state.opp is not None:
+        blocked.add(state.opp)
     if state.placed is not None:
         blocked.discard(state.placed.pos)
-    reachable = {
-        cell
-        for cell in neighbours(bomb_pos)
-        if cell not in blocked
-    }
-    if not reachable:
-        return False
-    if reachable - blast:
-        return True
+    reachable = {state.pos}
     for _ in range(countdown):
         nxt: set[Coord] = set()
         for cur in reachable:
-            for cell in neighbours(cur):
+            for cell in neighbours(cur, state.board.size):
                 if cell not in blocked:
                     nxt.add(cell)
         reachable = nxt
@@ -304,7 +366,8 @@ def choose_action(
     deadline_ms: float | None = None,
 ) -> Action:
     """Choose a legal action with a conservative time cutoff."""
-    deadline = time.monotonic() + ((deadline_ms or MAX_DECISION_MS) / 1000.0)
+    budget_ms = MAX_DECISION_MS if deadline_ms is None else max(0.0, deadline_ms)
+    deadline = time.monotonic() + (budget_ms / 1000.0)
     legal = list(state.board.legal_moves())
     if not legal:
         return move("N")
@@ -315,9 +378,7 @@ def choose_action(
         return bomb_action
 
     belief = _opponent_locations(state, match_state)
-    opponent = state.opp if state.opp is not None else (
-        belief[0] if len(belief) == 1 else None
-    )
+    opponent_starts = [state.opp] if state.opp is not None else belief
 
     fallback = move(legal[0])
     best_action = fallback
@@ -330,65 +391,36 @@ def choose_action(
         if own_dest is None:
             continue
 
-        if opponent is not None:
-            opp_actions = _opponent_actions(state, opponent, belief)
-        else:
-            opp_actions = [(cell, 1.0) for cell in belief] if belief else [(None, 1.0)]
-
         robust = float("inf")
         expected = 0.0
         total_weight = 0.0
-        for opp_dest, weight in opp_actions:
-            if opp_dest is None:
-                joint_own = own_dest
-                joint_opp = opponent
-                sim_blocked = set(state.board.obstacles) | set(state.board.trails)
-            else:
-                collision = own_dest == opp_dest
-                if collision:
-                    joint_own = state.pos
-                    sim_blocked = set(state.board.obstacles) | set(state.board.trails)
-                    sim_blocked.add(own_dest)
-                    sim_blocked.add(state.pos)
-                else:
-                    joint_own = own_dest
-                    sim_blocked = set(state.board.obstacles) | set(state.board.trails)
-                    sim_blocked.add(state.pos)
-                    sim_blocked.add(opp_dest)
-                joint_opp = opp_dest
-                # score function needs the official board but accepts a fixed blocked set.
-                temporary_score = 0.0
-                region = flood_region(joint_own, sim_blocked)
-                mobility = len([
-                    n for n in neighbours(joint_own)
-                    if n not in sim_blocked
-                ])
-                own_area, opp_area, contested = voronoi(
-                    joint_own,
-                    joint_opp,
-                    sim_blocked,
-                )
-                centre_distance = abs(joint_own[0] - 4) + abs(joint_own[1] - 4)
-                pickup = 18.0 - 2.5 * centre_distance if state.pickup else 0.0
-                if joint_own == CENTRE and state.pickup:
-                    pickup += 100.0
-                temporary_score = (
-                    3.0 * len(region)
-                    + 8.0 * mobility
-                    + 2.0 * own_area
-                    - 1.5 * opp_area
-                    + 0.5 * contested
-                    + pickup
-                )
-                robust = min(robust, temporary_score)
-                expected += temporary_score * weight
-                total_weight += weight
-
-        if opp_actions and opp_actions[0][0] is None:
-            score, _ = candidate_score(state, own_dest, opponent)
+        if not opponent_starts:
+            score, _ = candidate_score(state, own_dest, None)
             robust = score
             expected = score
             total_weight = 1.0
+        else:
+            for opponent_start in opponent_starts:
+                if own_dest == opponent_start:
+                    # The occupied start square is not a legal destination.
+                    robust = min(robust, -10_000.0)
+                    expected -= 10_000.0 / len(opponent_starts)
+                    total_weight += 1.0 / len(opponent_starts)
+                    continue
+                actions = _opponent_actions(state, opponent_start)
+                if not actions:
+                    # The opponent has no normal move at turn start.
+                    robust = min(robust, 10_000.0)
+                    expected += 10_000.0 / len(opponent_starts)
+                    total_weight += 1.0 / len(opponent_starts)
+                    continue
+                belief_weight = 1.0 / len(opponent_starts)
+                for opp_dest, action_weight in actions:
+                    score = _joint_score(state, own_dest, opponent_start, opp_dest)
+                    robust = min(robust, score)
+                    weight = belief_weight * action_weight
+                    expected += score * weight
+                    total_weight += weight
 
         blended = 0.35 * robust + 0.65 * (expected / total_weight if total_weight else robust)
         if blended > best_score:

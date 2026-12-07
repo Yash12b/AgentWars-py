@@ -26,7 +26,7 @@ Available Actions (returned by `on_turn`):
 
 from __future__ import annotations
 
-import random
+import sys
 from typing import Any
 
 from client import (
@@ -35,7 +35,6 @@ from client import (
     StartInfo,
     TurnState,
     move,
-    place_bomb,
     run_agent,
 )
 from strategy import choose_action
@@ -57,14 +56,8 @@ def setup_match(
     return {
         "match_id": start.match_id,
         "you": start.you,
-        "pos": start.pos,
         "opp_start": start.opp_start,
-        "obstacles": list(start.obstacles),
-        "turn_timeout_ms": start.turn_timeout_ms,
-        "rng": random.Random(start.match_id.__hash__()),
         "opp_last_seen_turn": 0,
-        "own_bomb_placed_turn": None,
-        "own_bomb_countdown": None,
         "last_reason": "fallback",
         "last_score": None,
     }
@@ -78,17 +71,18 @@ def on_turn(
     """Called each turn. Return `move(direction)` or `place_bomb(countdown)`."""
     if state.opp is not None:
         match_state["opp_last_seen_turn"] = state.t
-    cutoff_ms = max(100.0, min(450.0, state.deadline_ms - 200.0))
+    cutoff_ms = max(0.0, min(450.0, state.deadline_ms - 200.0))
     try:
         action = choose_action(state, match_state, cutoff_ms)
-    except Exception:
+    except Exception as exc:
+        print(
+            f"[strategy] safe fallback after {type(exc).__name__}",
+            file=sys.stderr,
+        )
         legal = state.board.legal_moves()
         if legal:
             return move(legal[0])
         return move("N")
-    if action.kind == "BOMB":
-        match_state["own_bomb_placed_turn"] = state.t
-        match_state["own_bomb_countdown"] = action.cd
     return action
 
 
