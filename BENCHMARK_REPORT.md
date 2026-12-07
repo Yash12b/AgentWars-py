@@ -63,11 +63,17 @@ versus 464-524 ms for Version 1).
 - The attempted 1,000-game final-strategy run was stopped before completion.
   Final-code results above are from 80 games; the 800-game run predates the
   terminal-scoring refinement.
-- No practice or tournament WebSocket server was available. Server protocol,
-  event-loop behavior, and official win rates remain unverified.
+- **Deployed WebSocket smoke test:** The SDK connected to the supplied
+  `wss://agentwars.in/ws/agent` endpoint and completed one tournament match:
+  draw by `DRAW_NO_MOVES` on turn 20 (W=0, D=1, L=0; 1 point). This confirms
+  end-to-end lobby, match, action, and completion handling for one game only.
+- This was a mock deployment, not an independently verified organizer
+  production endpoint. One match does not establish a win rate or test all
+  server behaviors.
 - The participant guide says obstacles survive explosions, while the starter
   SDK note says they are destroyed. The simulator follows the participant
-  guide; confirm this behavior against the official server when possible.
+  guide; the one deployed match did not test this behavior, so confirm it with
+  an explosion match when possible.
 - The agent itself did not exceed the 3-second local decision limit in either
   completed benchmark run. Local latency measurements do not include network
   or server overhead.
