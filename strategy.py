@@ -23,6 +23,7 @@ from client import (
 
 BOARD_SIZE = 9
 MAX_DECISION_MS = 450.0
+MAX_BELIEF_SCENARIOS = 12
 
 
 def in_bounds(coord: Coord, size: int = BOARD_SIZE) -> bool:
@@ -192,6 +193,36 @@ def _opponent_actions(
     return [(pos, weight / weight_sum) for pos, weight in weighted]
 
 
+def _belief_scenarios(belief: Sequence[Coord]) -> list[tuple[Coord, float]]:
+    if len(belief) <= MAX_BELIEF_SCENARIOS:
+        weight = 1.0 / len(belief) if belief else 0.0
+        return [(cell, weight) for cell in belief]
+
+    buckets: dict[tuple[int, int], list[Coord]] = {}
+    for cell in belief:
+        bucket = (cell[0] // 3, cell[1] // 3)
+        buckets.setdefault(bucket, []).append(cell)
+
+    scenarios = []
+    total = len(belief)
+    for cells in buckets.values():
+        mean_r = sum(cell[0] for cell in cells) / len(cells)
+        mean_c = sum(cell[1] for cell in cells) / len(cells)
+        representative = min(
+            cells,
+            key=lambda cell: (abs(cell[0] - mean_r) + abs(cell[1] - mean_c), cell),
+        )
+        scenarios.append((representative, len(cells) / total))
+
+    if len(scenarios) <= MAX_BELIEF_SCENARIOS:
+        return scenarios
+
+    scenarios.sort(key=lambda item: (-item[1], item[0]))
+    selected = scenarios[:MAX_BELIEF_SCENARIOS]
+    weight_total = sum(weight for _, weight in selected)
+    return [(cell, weight / weight_total) for cell, weight in selected]
+
+
 def _resolve_joint_moves(
     state: TurnState,
     own_dest: Coord,
@@ -205,11 +236,12 @@ def _resolve_joint_moves(
     if own_dest == opponent_dest:
         blocked.add(own_dest)
         blocked.add(opponent_start)
+        blocked.update((state.pos, opponent_start))
         return state.pos, opponent_start, blocked
 
     blocked.add(state.pos)
     blocked.add(opponent_start)
-    blocked.add(opponent_dest)
+    blocked.update((own_dest, opponent_dest))
     return own_dest, opponent_dest, blocked
 
 
@@ -226,11 +258,20 @@ def _joint_score(
         opponent_dest,
     )
 
-    region = flood_region(own_pos, blocked, state.board.size)
+    region = flood_region(own_pos, blocked - {own_pos}, state.board.size)
     mobility = sum(
         1 for cell in neighbours(own_pos, state.board.size)
         if cell not in blocked
     )
+    opponent_mobility = sum(
+        1 for cell in neighbours(opp_pos, state.board.size)
+        if cell not in blocked
+    )
+    if mobility == 0:
+        return 0.0 if opponent_mobility == 0 else -10_000.0
+    if opponent_mobility == 0:
+        return 10_000.0
+
     ours, opps, contested = voronoi(own_pos, opp_pos, blocked)
     centre_distance = abs(own_pos[0] - 4) + abs(own_pos[1] - 4)
     pickup = 18.0 - 2.5 * centre_distance if state.pickup else 0.0
@@ -258,51 +299,122 @@ def blast_cells(pos: Coord) -> set[Coord]:
     }
 
 
+def sync_known_events(state: TurnState, match_state: dict) -> None:
+    """Reconcile remembered dynamic cells with globally visible game events."""
+    previous_bomb = match_state.get("active_bomb")
+    current_bomb = state.placed
+    if previous_bomb is not None and current_bomb is None:
+        if state.t > previous_bomb["pt"]:
+            state.board.trails.difference_update(blast_cells(previous_bomb["pos"]))
+        match_state["active_bomb"] = None
+    elif current_bomb is not None:
+        match_state["active_bomb"] = {
+            "pos": current_bomb.pos,
+            "pt": current_bomb.pt,
+        }
+
+    if state.pickup:
+        state.board.trails.discard(CENTRE)
+
+
 def can_escape_bomb(
     state: TurnState,
     bomb_pos: Coord,
     countdown: int,
-) -> bool:
+    deadline: float | None = None,
+) -> bool | None:
     blast = blast_cells(bomb_pos)
     blocked = set(state.board.obstacles) | set(state.board.trails)
     blocked.add(bomb_pos)
     if state.opp is not None:
         blocked.add(state.opp)
     if state.placed is not None:
-        blocked.discard(state.placed.pos)
-    reachable = {state.pos}
+        blocked.add(state.placed.pos)
+    paths: set[tuple[Coord, frozenset[Coord]]] = {
+        (state.pos, frozenset({state.pos}))
+    }
     for _ in range(countdown):
-        nxt: set[Coord] = set()
-        for cur in reachable:
-            for cell in neighbours(cur, state.board.size):
-                if cell not in blocked:
-                    nxt.add(cell)
-        reachable = nxt
-        if reachable - blast:
+        next_paths: set[tuple[Coord, frozenset[Coord]]] = set()
+        for current, departed in paths:
+            if deadline is not None and time.monotonic() >= deadline:
+                return None
+            for nxt in neighbours(current, state.board.size):
+                if nxt in blocked or nxt in departed:
+                    continue
+                next_paths.add((nxt, departed | {current}))
+        paths = next_paths
+        if not paths:
+            return False
+    return any(pos not in blast for pos, _ in paths)
+
+
+def opponent_can_escape_bomb(
+    state: TurnState,
+    bomb_pos: Coord,
+    countdown: int,
+    deadline: float | None = None,
+) -> bool | None:
+    if state.opp is None:
+        return True
+    blast = blast_cells(bomb_pos)
+    if state.opp not in blast:
+        return True
+
+    blocked = set(state.board.obstacles) | set(state.board.trails) | {bomb_pos, state.pos}
+    if state.placed is not None:
+        blocked.add(state.placed.pos)
+    blocked.discard(state.opp)
+    paths: set[tuple[Coord, frozenset[Coord]]] = {
+        (state.opp, frozenset({state.opp}))
+    }
+    for _ in range(countdown):
+        next_paths: set[tuple[Coord, frozenset[Coord]]] = set()
+        for current, departed in paths:
+            if deadline is not None and time.monotonic() >= deadline:
+                return None
+            for nxt in neighbours(current, state.board.size):
+                if nxt in blocked or nxt in departed:
+                    continue
+                next_paths.add((nxt, departed | {current}))
+        paths = next_paths
+        if not paths:
             return True
-    return False
+    return any(pos not in blast for pos, _ in paths)
 
 
-def choose_bomb_action(state: TurnState) -> Action | None:
+def choose_bomb_action(
+    state: TurnState,
+    deadline: float | None = None,
+) -> Action | None:
     if not state.has_bomb:
         return None
-    board = state.board
-    blocked = set(board.obstacles) | set(board.trails)
-    if state.placed is not None:
-        blocked.discard(state.placed.pos)
 
-    candidate_region = flood_region(state.pos, blocked)
-    if len(candidate_region) < 12:
+    if state.opp is None or state.opp not in blast_cells(state.pos):
         return None
 
-    for countdown in (3, 4, 5, 2):
-        if can_escape_bomb(state, state.pos, countdown):
-            if state.opp is not None:
-                blast = blast_cells(state.pos)
-                if state.opp in blast:
-                    return place_bomb(countdown)
-            if state.t >= 12 and len(candidate_region) <= 25:
-                return place_bomb(countdown)
+    for countdown in (2, 3, 4, 5):
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
+        own_can_escape = can_escape_bomb(
+            state,
+            state.pos,
+            countdown,
+            deadline,
+        )
+        if own_can_escape is None:
+            return None
+        if not own_can_escape:
+            continue
+        opponent_can_escape = opponent_can_escape_bomb(
+            state,
+            state.pos,
+            countdown,
+            deadline,
+        )
+        if opponent_can_escape is None:
+            return None
+        if not opponent_can_escape:
+            return place_bomb(countdown)
     return None
 
 
@@ -366,21 +478,43 @@ def choose_action(
     deadline_ms: float | None = None,
 ) -> Action:
     """Choose a legal action with a conservative time cutoff."""
+    sync_known_events(state, match_state)
     budget_ms = MAX_DECISION_MS if deadline_ms is None else max(0.0, deadline_ms)
     deadline = time.monotonic() + (budget_ms / 1000.0)
     legal = list(state.board.legal_moves())
     if not legal:
         return move("N")
 
-    bomb_action = choose_bomb_action(state)
+    fallback = move(legal[0])
+    if time.monotonic() >= deadline:
+        match_state["last_reason"] = "deadline_fallback"
+        match_state["last_score"] = None
+        return fallback
+
+    bomb_action = choose_bomb_action(state, deadline)
     if bomb_action is not None:
         match_state["last_reason"] = "placed_bomb"
         return bomb_action
 
     belief = _opponent_locations(state, match_state)
-    opponent_starts = [state.opp] if state.opp is not None else belief
+    opponent_starts = (
+        [(state.opp, 1.0)]
+        if state.opp is not None
+        else _belief_scenarios(belief)
+    )
+    opponent_models = []
+    for opponent_start, belief_weight in opponent_starts:
+        if time.monotonic() >= deadline:
+            break
+        opponent_models.append(
+            (opponent_start, belief_weight, _opponent_actions(state, opponent_start))
+        )
 
-    fallback = move(legal[0])
+    if len(opponent_models) < len(opponent_starts):
+        match_state["last_reason"] = "deadline_fallback"
+        match_state["last_score"] = None
+        return fallback
+
     best_action = fallback
     best_score = float("-inf")
 
@@ -394,33 +528,43 @@ def choose_action(
         robust = float("inf")
         expected = 0.0
         total_weight = 0.0
+        complete = True
         if not opponent_starts:
             score, _ = candidate_score(state, own_dest, None)
             robust = score
             expected = score
             total_weight = 1.0
         else:
-            for opponent_start in opponent_starts:
+            for opponent_start, belief_weight, actions in opponent_models:
+                if time.monotonic() >= deadline:
+                    complete = False
+                    break
                 if own_dest == opponent_start:
                     # The occupied start square is not a legal destination.
                     robust = min(robust, -10_000.0)
-                    expected -= 10_000.0 / len(opponent_starts)
-                    total_weight += 1.0 / len(opponent_starts)
+                    expected -= 10_000.0 * belief_weight
+                    total_weight += belief_weight
                     continue
-                actions = _opponent_actions(state, opponent_start)
                 if not actions:
                     # The opponent has no normal move at turn start.
                     robust = min(robust, 10_000.0)
-                    expected += 10_000.0 / len(opponent_starts)
-                    total_weight += 1.0 / len(opponent_starts)
+                    expected += 10_000.0 * belief_weight
+                    total_weight += belief_weight
                     continue
-                belief_weight = 1.0 / len(opponent_starts)
                 for opp_dest, action_weight in actions:
+                    if time.monotonic() >= deadline:
+                        complete = False
+                        break
                     score = _joint_score(state, own_dest, opponent_start, opp_dest)
                     robust = min(robust, score)
                     weight = belief_weight * action_weight
                     expected += score * weight
                     total_weight += weight
+                if not complete:
+                    break
+
+        if not complete:
+            break
 
         blended = 0.35 * robust + 0.65 * (expected / total_weight if total_weight else robust)
         if blended > best_score:

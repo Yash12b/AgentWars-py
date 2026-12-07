@@ -10,23 +10,52 @@ implementation is in `strategy.py`; `client/` is not modified.
 - Uses the official `BoardState.legal_moves()` API as the legal action authority.
 - Scores flood-fill area, immediate mobility, 8-neighbor Voronoi territory,
   pickup distance, and active-bomb risk.
+- Prioritizes forced next-turn wins, losses, and mutual blocks over spatial
+  heuristics so territory cannot outweigh a terminal outcome.
 - Evaluates visible opponent moves and a reachability belief over hidden
   opponent positions, scoring joint actions with weighted expectation and a
   conservative worst-case component.
+- Clusters large hidden-location sets into spatially weighted scenarios to
+  bound the joint-action workload.
 - Resolves same-destination collisions by leaving both agents at their
   start-of-turn positions and blocking the shared destination; successful
   joint moves trail both departure cells.
 - Applies a 450 ms internal cutoff, leaving additional SDK and network margin
-  below the 3000 ms deadline. If no time budget remains, it returns the first
-  legal move without further search.
+  below the 3000 ms deadline. If the per-turn deadline is omitted, the timeout
+  from match setup is used but capped at 3000 ms. If no time budget remains, it
+  returns the first legal move without further search.
 - Logs a concise error type and uses the first legal move as an exception
   fallback at the callback boundary.
+- Tracks globally visible bomb events and pickup appearance to invalidate
+  stale remembered trails, including cells outside current vision.
 
 ## Bomb handling
 
 Bomb placement is only considered when it has a clear tactical value. The
-strategy checks that the 3x3 blast is escapable, prefers countdowns that allow
-the owner to leave the blast, and avoids early placement in large open areas.
+strategy searches for a self-avoiding route that leaves the 3x3 blast before
+detonation, and rejects placement if a visible opponent can also escape by the
+selected countdown. It prefers the shortest fuse that traps the opponent while
+leaving the owner a safe route. It does not use a bomb against a hidden
+opponent.
+
+## Validation harness
+
+`local_game.py` is test-only. It models simultaneous actions, player-local
+5x5 observations, trails, delayed pickup, the private countdown, bomb blocking,
+post-movement explosions, and match endings. `benchmark_full.py` compares the
+agent with eight local heuristic opponents. Neither file replaces the official
+server, and the simulator's rules still require event-server verification.
+
+```bash
+.venv/bin/python -m unittest discover -s tests -v
+.venv/bin/python benchmark_full.py --matches 125
+```
+
+The benchmark runs 1,000 total games across eight local opponent policies.
+Its results are simulator-only and do not establish tournament win rates.
+
+The decision search uses bounded spatial area and joint action enumeration;
+it does not use MCTS, minimax tree search, or learned inference.
 
 ## Run
 

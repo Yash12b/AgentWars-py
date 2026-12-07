@@ -1,16 +1,21 @@
 import unittest
+from unittest.mock import patch
 
-from client import BoardState, StartInfo, TurnState, PlacedBomb
+from client import BoardState, StartInfo, TurnState, PlacedBomb, move
 from client.types import DIR_DELTAS
-from play import setup_match
+from play import on_turn, setup_match
 from strategy import (
     blast_cells,
     can_escape_bomb,
     choose_action,
+    choose_bomb_action,
     destination,
     flood_region,
+    opponent_can_escape_bomb,
     _opponent_locations,
+    _joint_score,
     _resolve_joint_moves,
+    sync_known_events,
 )
 
 
@@ -95,12 +100,71 @@ class BombTests(unittest.TestCase):
         self.assertFalse(can_escape_bomb(state, (4, 4), 1))
         self.assertTrue(can_escape_bomb(state, (4, 4), 2))
 
+    def test_escape_must_remain_possible_until_detonation(self):
+        open_cells = {(4, 4), (3, 3), (2, 2)}
+        obstacles = {
+            (r, c)
+            for r in range(9)
+            for c in range(9)
+            if (r, c) not in open_cells
+        }
+        state = make_state(pos=(4, 4), opp=None, obstacles=obstacles)
+        self.assertTrue(can_escape_bomb(state, (4, 4), 2))
+        self.assertFalse(can_escape_bomb(state, (4, 4), 3))
+
     def test_bomb_placement_is_only_considered_with_bomb(self):
         state = make_state(pos=(4, 4), opp=(8, 8), has_bomb=True)
         action = choose_action(state, {})
         self.assertIn(action.kind, ("MOVE", "BOMB"))
         if action.kind == "BOMB":
             self.assertIn(action.cd, (2, 3, 4, 5))
+
+    def test_bomb_is_not_used_when_visible_opponent_can_escape(self):
+        state = make_state(pos=(4, 4), opp=(4, 3), has_bomb=True)
+        self.assertIsNone(choose_bomb_action(state))
+
+    def test_bomb_uses_shortest_fuse_that_traps_opponent_and_allows_own_escape(self):
+        open_cells = {
+            (4, 4),
+            (4, 3),
+            (3, 3),
+            (3, 4),
+            (3, 5),
+            (4, 5),
+            (4, 6),
+        }
+        obstacles = {
+            (r, c)
+            for r in range(9)
+            for c in range(9)
+            if (r, c) not in open_cells
+        }
+        state = make_state(
+            pos=(4, 4),
+            opp=(4, 3),
+            obstacles=obstacles,
+            has_bomb=True,
+        )
+        action = choose_bomb_action(state)
+        self.assertIsNotNone(action)
+        self.assertEqual((action.kind, action.cd), ("BOMB", 2))
+
+    def test_bomb_is_not_needed_if_opponent_will_be_blocked_before_detonation(self):
+        open_cells = {(4, 4), (4, 3), (3, 3), (4, 5), (4, 6)}
+        obstacles = {
+            (r, c)
+            for r in range(9)
+            for c in range(9)
+            if (r, c) not in open_cells
+        }
+        state = make_state(
+            pos=(4, 4),
+            opp=(4, 3),
+            obstacles=obstacles,
+            has_bomb=True,
+        )
+        self.assertTrue(opponent_can_escape_bomb(state, (4, 4), 2))
+        self.assertIsNone(choose_bomb_action(state))
 
     def test_bomb_square_is_blocked_and_blast_removed_trails(self):
         state = make_state(
@@ -114,6 +178,28 @@ class BombTests(unittest.TestCase):
 
 
 class FallbackTests(unittest.TestCase):
+    def test_missing_deadline_uses_capped_match_timeout(self):
+        start = StartInfo(
+            match_id="m",
+            resume_token="r",
+            you="A",
+            size=9,
+            pos=(0, 0),
+            opp_start=(8, 8),
+            obstacles=[],
+            turn_timeout_ms=5000,
+            max_strikes=3,
+        )
+        match_state = setup_match(start, {})
+        self.assertEqual(match_state["turn_timeout_ms"], 3000)
+        state = make_state(pos=(0, 0), opp=(8, 8))
+        state.deadline_ms = 0
+        expected = move(state.board.legal_moves()[0])
+        with patch("play.choose_action", return_value=expected) as choose:
+            action = on_turn(state, match_state, {})
+        self.assertEqual(action, expected)
+        self.assertEqual(choose.call_args.args[2], 450.0)
+
     def test_setup_and_single_move_fallback(self):
         start = StartInfo(
             match_id="m",
@@ -135,6 +221,13 @@ class FallbackTests(unittest.TestCase):
 
     def test_expired_budget_returns_first_legal_move(self):
         state = make_state(pos=(4, 4), opp=(8, 8))
+        expected = state.board.legal_moves()[0]
+        action = choose_action(state, {}, deadline_ms=0)
+        self.assertEqual(action.kind, "MOVE")
+        self.assertEqual(action.dir, expected)
+
+    def test_expired_budget_does_not_run_bomb_search(self):
+        state = make_state(pos=(4, 4), opp=(4, 3), has_bomb=True)
         expected = state.board.legal_moves()[0]
         action = choose_action(state, {}, deadline_ms=0)
         self.assertEqual(action.kind, "MOVE")
@@ -163,7 +256,7 @@ class SimultaneousResolverTests(unittest.TestCase):
         self.assertEqual(own_pos, (4, 3))
         self.assertEqual(opp_pos, (4, 5))
         self.assertIn((4, 4), blocked)
-        self.assertNotIn((4, 3), blocked)
+        self.assertIn((4, 3), blocked)
         self.assertIn((4, 5), blocked)
 
     def test_centre_collision_does_not_collect_pickup(self):
@@ -189,8 +282,49 @@ class SimultaneousResolverTests(unittest.TestCase):
         )
         self.assertIn((4, 3), blocked)
         self.assertIn((4, 5), blocked)
-        self.assertNotIn((3, 3), blocked)
+        self.assertIn((3, 3), blocked)
         self.assertIn((3, 5), blocked)
+
+
+class TerminalScoreTests(unittest.TestCase):
+    def test_scoring_a_forced_win_above_territory_heuristics(self):
+        state = make_state(pos=(4, 3), opp=(4, 5))
+        opponent_neighbours = set(
+            (4 + dr, 4 + dc) for dr, dc in DIR_DELTAS.values()
+        )
+        state.board.obstacles.update(
+            cell for cell in opponent_neighbours
+            if cell not in {state.pos, state.opp}
+        )
+        state.board.obstacles.discard((2, 2))
+        self.assertEqual(_joint_score(state, (3, 2), state.opp, (4, 4)), 10_000.0)
+
+    def test_scoring_a_forced_loss_below_territory_heuristics(self):
+        state = make_state(pos=(4, 3), opp=(4, 5))
+        own_neighbours = set(
+            (4 + dr, 4 + dc) for dr, dc in DIR_DELTAS.values()
+        )
+        opponent_future_neighbours = set(
+            (5 + dr, 6 + dc) for dr, dc in DIR_DELTAS.values()
+        )
+        state.board.obstacles.update(
+            cell
+            for cell in own_neighbours | opponent_future_neighbours
+            if cell not in {state.pos, state.opp, (6, 7)}
+        )
+        self.assertEqual(_joint_score(state, (4, 4), state.opp, (5, 6)), -10_000.0)
+
+    def test_scoring_a_mutual_block_as_draw(self):
+        state = make_state(pos=(4, 3), opp=(4, 5))
+        state.board.obstacles.update(
+            cell
+            for cell in (
+                {(4 + dr, 3 + dc) for dr, dc in DIR_DELTAS.values()}
+                | {(4 + dr, 5 + dc) for dr, dc in DIR_DELTAS.values()}
+            )
+            if cell not in {state.pos, state.opp}
+        )
+        self.assertEqual(_joint_score(state, (4, 4), state.opp, (4, 4)), 0.0)
 
 
 class BeliefTests(unittest.TestCase):
@@ -206,6 +340,26 @@ class BeliefTests(unittest.TestCase):
         self.assertNotIn((0, 0), belief)
         self.assertTrue(belief)
         self.assertTrue(all(not state.board.in_vision(*cell) for cell in belief))
+
+    def test_known_blast_clears_stale_memory_outside_vision(self):
+        state = make_state(pos=(0, 0), opp=None, t=9)
+        stale = (7, 7)
+        obstacle = (7, 8)
+        state.board.trails.add(stale)
+        state.board.trails.add(obstacle)
+        state.board.obstacles.add(obstacle)
+        sync_known_events(
+            state,
+            {"active_bomb": {"pos": (7, 7), "pt": 5}},
+        )
+        self.assertNotIn(stale, state.board.trails)
+        self.assertIn(obstacle, state.board.obstacles)
+
+    def test_globally_visible_pickup_clears_stale_center_trail(self):
+        state = make_state(pos=(0, 0), opp=None, pickup=True)
+        state.board.trails.add((4, 4))
+        sync_known_events(state, {})
+        self.assertNotIn((4, 4), state.board.trails)
 
 if __name__ == "__main__":
     unittest.main()

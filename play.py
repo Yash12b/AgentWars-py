@@ -20,8 +20,8 @@ Available Actions (returned by `on_turn`):
     - Requires `state.has_bomb` to be `True` (otherwise the server rejects it).
     - Consumes your turn: you stay in place and do not leave a new trail.
     - When the countdown reaches `0`, it detonates in a 3x3 blast centered on
-      the bomb's tile, destroying trails and obstacles and eliminating any agent
-      caught inside (hitting both agents results in a draw).
+      the bomb's tile, destroying trails and eliminating any agent caught
+      inside (hitting both agents results in a draw).
 """
 
 from __future__ import annotations
@@ -57,6 +57,7 @@ def setup_match(
         "match_id": start.match_id,
         "you": start.you,
         "opp_start": start.opp_start,
+        "turn_timeout_ms": min(3000, max(0, start.turn_timeout_ms)),
         "opp_last_seen_turn": 0,
         "last_reason": "fallback",
         "last_score": None,
@@ -71,7 +72,8 @@ def on_turn(
     """Called each turn. Return `move(direction)` or `place_bomb(countdown)`."""
     if state.opp is not None:
         match_state["opp_last_seen_turn"] = state.t
-    cutoff_ms = max(0.0, min(450.0, state.deadline_ms - 200.0))
+    available_ms = state.deadline_ms or match_state.get("turn_timeout_ms", 3000)
+    cutoff_ms = max(0.0, min(450.0, available_ms - 200.0))
     try:
         action = choose_action(state, match_state, cutoff_ms)
     except Exception as exc:
