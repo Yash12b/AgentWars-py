@@ -68,12 +68,12 @@ versus 464-524 ms for Version 1).
   engine.
 - An earlier 1,000-game-per-opponent attempt was stopped before completion;
   the later requested 800-game run completed and is reported above.
-- **Deployed WebSocket smoke test on the preceding strategy revision:** The
-  SDK connected to the supplied `wss://agentwars.in/ws/agent` endpoint and
-  completed one tournament match: draw by `DRAW_NO_MOVES` on turn 20
-  (W=0, D=1, L=0; 1 point). It confirms end-to-end lobby, match, action, and
-  completion handling for one game only; it was not rerun after the latest
-  strategy changes.
+- **Deployed WebSocket smoke test on the current strategy:** The refreshed
+  official Python client connected to `wss://agentwars.in/ws/agent` and
+  completed one tournament match. Our slot won by `NO_MOVES` on turn 19
+  (W=1, D=0, L=0; 3 points). This verifies end-to-end lobby, match, action,
+  and completion handling for one game only; it does not establish a win rate
+  or exercise bomb detonation.
 - This was a mock deployment, not an independently verified organizer
   production endpoint. One match does not establish a win rate or test all
   server behaviors.
