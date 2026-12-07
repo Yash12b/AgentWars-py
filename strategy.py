@@ -129,16 +129,11 @@ def _opponent_locations(state: TurnState, match_state: dict) -> list[Coord]:
     if last is None:
         return []
     elapsed = max(1, state.t - int(match_state.get("opp_last_seen_turn", 0)))
-    blocked = _blocked_for_position(state)
+    blocked = _blocked_for_position(state) | {state.pos}
     blocked.discard(last)
     reachable: set[Coord] = {last}
     if elapsed > 10:
-        reachable = {
-            (r, c)
-            for r in range(state.board.size)
-            for c in range(state.board.size)
-            if (r, c) not in blocked and not state.board.in_vision(r, c)
-        }
+        reachable = flood_region(last, blocked, state.board.size)
     else:
         for _ in range(elapsed):
             frontier: set[Coord] = set()
@@ -245,6 +240,23 @@ def _resolve_joint_moves(
     return own_dest, opponent_dest, blocked
 
 
+def _bomb_detonation_probability(state: TurnState) -> float:
+    """Estimate detonation chance, using a uniform prior over hidden live fuses."""
+    if state.placed is None:
+        return 0.0
+    elapsed = state.t - state.placed.pt
+    if state.placed.cd is not None:
+        return 1.0 if elapsed >= state.placed.cd else 0.0
+    if elapsed < 2:
+        return 0.0
+    possible_fuses = [
+        countdown
+        for countdown in (2, 3, 4, 5)
+        if countdown >= elapsed
+    ]
+    return 1.0 / len(possible_fuses) if possible_fuses else 1.0
+
+
 def _joint_score(
     state: TurnState,
     own_dest: Coord,
@@ -258,6 +270,19 @@ def _joint_score(
         opponent_dest,
     )
 
+    detonation_probability = _bomb_detonation_probability(state)
+    detonation_outcome: float | None = None
+    if state.placed is not None and detonation_probability:
+        blast = blast_cells(state.placed.pos)
+        own_hit = own_pos in blast
+        opponent_hit = opp_pos in blast
+        if own_hit and opponent_hit:
+            detonation_outcome = 0.0
+        elif own_hit:
+            detonation_outcome = -10_000.0
+        elif opponent_hit:
+            detonation_outcome = 10_000.0
+
     region = flood_region(own_pos, blocked - {own_pos}, state.board.size)
     mobility = sum(
         1 for cell in neighbours(own_pos, state.board.size)
@@ -268,26 +293,40 @@ def _joint_score(
         if cell not in blocked
     )
     if mobility == 0:
-        return 0.0 if opponent_mobility == 0 else -10_000.0
-    if opponent_mobility == 0:
-        return 10_000.0
+        score = 0.0 if opponent_mobility == 0 else -10_000.0
+    elif opponent_mobility == 0:
+        score = 10_000.0
+    else:
+        ours, opps, contested = voronoi(own_pos, opp_pos, blocked)
+        pickup_destroyed = (
+            state.pickup and own_dest == opponent_dest == CENTRE
+        )
+        centre_distance = abs(own_pos[0] - 4) + abs(own_pos[1] - 4)
+        pickup = (
+            18.0 - 2.5 * centre_distance
+            if state.pickup and not pickup_destroyed
+            else 0.0
+        )
+        if own_pos == CENTRE and state.pickup and not pickup_destroyed:
+            pickup += 100.0
+        if state.placed is not None and own_pos in blast_cells(state.placed.pos):
+            pickup -= 40.0
 
-    ours, opps, contested = voronoi(own_pos, opp_pos, blocked)
-    centre_distance = abs(own_pos[0] - 4) + abs(own_pos[1] - 4)
-    pickup = 18.0 - 2.5 * centre_distance if state.pickup else 0.0
-    if own_pos == CENTRE and state.pickup:
-        pickup += 100.0
-    if state.placed is not None and own_pos in blast_cells(state.placed.pos):
-        pickup -= 40.0
+        score = (
+            3.0 * len(region)
+            + 8.0 * mobility
+            + 2.0 * ours
+            - 1.5 * opps
+            + 0.5 * contested
+            + pickup
+        )
 
-    return (
-        3.0 * len(region)
-        + 8.0 * mobility
-        + 2.0 * ours
-        - 1.5 * opps
-        + 0.5 * contested
-        + pickup
-    )
+    if detonation_outcome is not None:
+        score = (
+            (1.0 - detonation_probability) * score
+            + detonation_probability * detonation_outcome
+        )
+    return score
 
 
 def blast_cells(pos: Coord) -> set[Coord]:
@@ -449,7 +488,7 @@ def candidate_score(
     bomb_risk = 0.0
     if state.placed is not None:
         if own_pos in blast_cells(state.placed.pos):
-            bomb_risk -= 40.0
+            bomb_risk = -40.0
 
     score = (
         3.0 * len(region)
@@ -460,6 +499,12 @@ def candidate_score(
         + pickup_score
         + bomb_risk
     )
+    if (
+        state.placed is not None
+        and own_pos in blast_cells(state.placed.pos)
+    ):
+        probability = _bomb_detonation_probability(state)
+        score = probability * -10_000.0 + (1.0 - probability) * score
     components = {
         "region": float(len(region)),
         "mobility": float(mobility),

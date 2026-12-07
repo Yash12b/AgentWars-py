@@ -12,11 +12,16 @@ implementation is in `strategy.py`; `client/` is not modified.
   pickup distance, and active-bomb risk.
 - Prioritizes forced next-turn wins, losses, and mutual blocks over spatial
   heuristics so territory cannot outweigh a terminal outcome.
+- Scores an in-zone detonation on the current move as a terminal outcome when
+  the owner fuse is known; for a hidden fuse, it weights the risk across legal
+  countdowns still consistent with the bomb remaining active.
 - Evaluates visible opponent moves and a reachability belief over hidden
   opponent positions, scoring joint actions with weighted expectation and a
   conservative worst-case component.
 - Clusters large hidden-location sets into spatially weighted scenarios to
-  bound the joint-action workload.
+  bound the joint-action workload. Long-hidden beliefs are limited to the
+  connected component reachable from the last-seen position through known
+  traversable cells, without treating our current tile as traversable.
 - Resolves same-destination collisions by leaving both agents at their
   start-of-turn positions and blocking the shared destination; successful
   joint moves trail both departure cells.
@@ -36,7 +41,8 @@ strategy searches for a self-avoiding route that leaves the 3x3 blast before
 detonation, and rejects placement if a visible opponent can also escape by the
 selected countdown. It prefers the shortest fuse that traps the opponent while
 leaving the owner a safe route. It does not use a bomb against a hidden
-opponent.
+opponent. When evaluating a currently active bomb, the strategy respects the
+known detonation turn or models the remaining possible hidden fuses.
 
 ## Validation harness
 

@@ -9,19 +9,21 @@ win rates.
 
 | Opponent | W-L-D | Avg. turns | Illegal / timeouts | P95 / max decision ms |
 |---|---:|---:|---:|---:|
-| Random | 9-1-0 | 18.0 | 0 / 0 | 64.597 / 97.783 |
-| Greedy | 5-4-1 | 21.9 | 0 / 0 | 70.677 / 112.639 |
-| Territory | 4-3-3 | 23.7 | 0 / 0 | 75.512 / 147.687 |
-| Survival | 5-5-0 | 23.7 | 0 / 0 | 69.753 / 111.273 |
-| Aggressive | 6-2-2 | 22.6 | 0 / 0 | 56.473 / 125.211 |
-| Bomb-seeking | 8-1-1 | 17.7 | 0 / 0 | 74.510 / 121.218 |
-| Bomb-defensive | 6-1-3 | 24.1 | 0 / 0 | 73.889 / 127.263 |
-| Adversarial | 8-2-0 | 20.1 | 0 / 0 | 77.963 / 121.332 |
+| Random | 9-1-0 | 18.0 | 0 / 0 | 59.435 / 78.648 |
+| Greedy | 5-4-1 | 21.7 | 0 / 0 | 57.275 / 100.342 |
+| Territory | 3-3-4 | 23.7 | 0 / 0 | 60.769 / 77.539 |
+| Survival | 5-5-0 | 23.2 | 0 / 0 | 55.978 / 94.663 |
+| Aggressive | 6-2-2 | 22.6 | 0 / 0 | 43.947 / 57.756 |
+| Bomb-seeking | 8-1-1 | 17.6 | 0 / 0 | 59.008 / 74.746 |
+| Bomb-defensive | 6-1-3 | 24.1 | 0 / 0 | 60.116 / 97.872 |
+| Adversarial | 7-2-1 | 20.2 | 0 / 0 | 63.148 / 105.314 |
 
-Across 80 games, the final strategy had 51 wins, 19 losses, and 10 draws. The
-50-sample synthetic hidden-belief timing check measured 96.007 ms P95 and
-126.283 ms maximum. Decision latency includes local observation construction
-and callback time, but excludes WebSocket and host event-loop overhead.
+Across 80 games, the final strategy had 49 wins, 19 losses, and 12 draws. The
+53-test suite passed. The 50-sample synthetic hidden-belief timing check
+measured 81.109 ms P95 and 81.202 ms maximum. Decision latency includes local
+observation construction and callback time, but excludes WebSocket and host
+event-loop overhead. Hidden enemy-bomb fuse scoring uses a uniform prior over
+the countdowns that could still be active.
 
 ## Expanded pre-refinement run
 
@@ -63,10 +65,12 @@ versus 464-524 ms for Version 1).
 - The attempted 1,000-game final-strategy run was stopped before completion.
   Final-code results above are from 80 games; the 800-game run predates the
   terminal-scoring refinement.
-- **Deployed WebSocket smoke test:** The SDK connected to the supplied
-  `wss://agentwars.in/ws/agent` endpoint and completed one tournament match:
-  draw by `DRAW_NO_MOVES` on turn 20 (W=0, D=1, L=0; 1 point). This confirms
-  end-to-end lobby, match, action, and completion handling for one game only.
+- **Deployed WebSocket smoke test on the preceding strategy revision:** The
+  SDK connected to the supplied `wss://agentwars.in/ws/agent` endpoint and
+  completed one tournament match: draw by `DRAW_NO_MOVES` on turn 20
+  (W=0, D=1, L=0; 1 point). It confirms end-to-end lobby, match, action, and
+  completion handling for one game only; it was not rerun after the
+  Gemini-audit fixes.
 - This was a mock deployment, not an independently verified organizer
   production endpoint. One match does not establish a win rate or test all
   server behaviors.

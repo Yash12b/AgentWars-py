@@ -7,6 +7,7 @@ from play import on_turn, setup_match
 from strategy import (
     blast_cells,
     can_escape_bomb,
+    candidate_score,
     choose_action,
     choose_bomb_action,
     destination,
@@ -286,6 +287,63 @@ class SimultaneousResolverTests(unittest.TestCase):
         self.assertIn((3, 5), blocked)
 
 
+class BombTimingTests(unittest.TestCase):
+    def test_known_bomb_is_fatal_on_its_detonation_turn(self):
+        state = make_state(
+            pos=(4, 3),
+            opp=(8, 8),
+            placed=PlacedBomb(pos=(4, 4), pt=8, cd=3),
+            t=11,
+        )
+        self.assertEqual(_joint_score(state, (3, 3), (8, 8), (7, 7)), -10_000.0)
+        self.assertEqual(candidate_score(state, (3, 3), None)[0], -10_000.0)
+
+    def test_known_bomb_is_not_fatal_before_its_detonation_turn(self):
+        state = make_state(
+            pos=(4, 3),
+            opp=(8, 8),
+            placed=PlacedBomb(pos=(4, 4), pt=8, cd=3),
+            t=10,
+        )
+        self.assertGreater(_joint_score(state, (3, 3), (8, 8), (7, 7)), -10_000.0)
+
+    def test_hidden_fuse_is_safe_on_first_turn_and_risky_from_second_turn(self):
+        state = make_state(
+            pos=(4, 3),
+            opp=(8, 8),
+            placed=PlacedBomb(pos=(4, 4), pt=8, cd=None),
+            t=9,
+        )
+        safe_score = _joint_score(state, (3, 3), (8, 8), (7, 7))
+        safe_candidate_score = candidate_score(state, (3, 3), None)[0]
+        state.t = 10
+        risky_score = _joint_score(state, (3, 3), (8, 8), (7, 7))
+        risky_candidate_score = candidate_score(state, (3, 3), None)[0]
+        self.assertGreater(safe_score, -10_000.0)
+        self.assertGreater(risky_score, -10_000.0)
+        self.assertLess(risky_score, safe_score)
+        self.assertGreater(risky_candidate_score, -10_000.0)
+        self.assertLess(risky_candidate_score, safe_candidate_score)
+
+    def test_due_bomb_rewards_eliminating_only_the_opponent(self):
+        state = make_state(
+            pos=(4, 3),
+            opp=(4, 6),
+            placed=PlacedBomb(pos=(4, 4), pt=8, cd=2),
+            t=10,
+        )
+        self.assertEqual(_joint_score(state, (4, 2), (4, 6), (4, 5)), 10_000.0)
+
+    def test_due_bomb_draws_if_both_players_are_in_the_blast(self):
+        state = make_state(
+            pos=(4, 3),
+            opp=(4, 6),
+            placed=PlacedBomb(pos=(4, 4), pt=8, cd=2),
+            t=10,
+        )
+        self.assertEqual(_joint_score(state, (3, 3), (4, 6), (4, 5)), 0.0)
+
+
 class TerminalScoreTests(unittest.TestCase):
     def test_scoring_a_forced_win_above_territory_heuristics(self):
         state = make_state(pos=(4, 3), opp=(4, 5))
@@ -326,6 +384,27 @@ class TerminalScoreTests(unittest.TestCase):
         )
         self.assertEqual(_joint_score(state, (4, 4), state.opp, (4, 4)), 0.0)
 
+    def test_centre_collision_does_not_value_the_destroyed_pickup(self):
+        with_pickup = make_state(
+            pos=(3, 4),
+            opp=(5, 4),
+            pickup=True,
+        )
+        without_pickup = make_state(pos=(3, 4), opp=(5, 4))
+        score_with_pickup = _joint_score(
+            with_pickup,
+            (4, 4),
+            with_pickup.opp,
+            (4, 4),
+        )
+        score_without_pickup = _joint_score(
+            without_pickup,
+            (4, 4),
+            without_pickup.opp,
+            (4, 4),
+        )
+        self.assertEqual(score_with_pickup, score_without_pickup)
+
 
 class BeliefTests(unittest.TestCase):
     def test_hidden_opponent_belief_is_current_step_not_stale_cell(self):
@@ -340,6 +419,34 @@ class BeliefTests(unittest.TestCase):
         self.assertNotIn((0, 0), belief)
         self.assertTrue(belief)
         self.assertTrue(all(not state.board.in_vision(*cell) for cell in belief))
+
+    def test_long_hidden_belief_excludes_disconnected_board_regions(self):
+        state = make_state(pos=(0, 0), opp=None, t=20)
+        state.board.opp_last_seen = (8, 0)
+        state.board.obstacles.update((r, 1) for r in range(9))
+        belief = _opponent_locations(
+            state,
+            {"opp_start": (8, 0), "opp_last_seen_turn": 0},
+        )
+        self.assertTrue(belief)
+        self.assertNotIn((4, 4), belief)
+        self.assertTrue(all(col == 0 for _, col in belief))
+
+    def test_hidden_belief_cannot_pass_through_our_current_position(self):
+        state = make_state(pos=(4, 4), opp=None, t=5)
+        state.board.opp_last_seen = (4, 3)
+        open_path = {(4, col) for col in range(3, 8)}
+        state.board.obstacles.update(
+            (r, c)
+            for r in range(9)
+            for c in range(9)
+            if (r, c) not in open_path
+        )
+        belief = _opponent_locations(
+            state,
+            {"opp_start": (4, 3), "opp_last_seen_turn": 1},
+        )
+        self.assertNotIn((4, 7), belief)
 
     def test_known_blast_clears_stale_memory_outside_vision(self):
         state = make_state(pos=(0, 0), opp=None, t=9)
