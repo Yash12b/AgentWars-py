@@ -1,7 +1,8 @@
+from time import monotonic
 import unittest
 from unittest.mock import patch
 
-from client import BoardState, StartInfo, TurnState, PlacedBomb, move
+from client import BoardState, StartInfo, TurnState, PlacedBomb, move, place_bomb
 from client.types import DIR_DELTAS
 from play import on_turn, setup_match
 from strategy import (
@@ -16,6 +17,7 @@ from strategy import (
     _opponent_locations,
     _joint_score,
     _resolve_joint_moves,
+    _second_ply_minimax,
     sync_known_events,
 )
 
@@ -167,6 +169,52 @@ class BombTests(unittest.TestCase):
         self.assertTrue(opponent_can_escape_bomb(state, (4, 4), 2))
         self.assertIsNone(choose_bomb_action(state))
 
+    def test_bomb_can_clear_a_trail_choke_when_escape_is_safe(self):
+        pos = (4, 3)
+        pocket = {
+            (4, 3), (3, 3), (5, 3), (4, 2), (3, 2), (5, 2),
+            (2, 1), (2, 2), (6, 1), (6, 2), (3, 1), (5, 1),
+        }
+        open_room = {
+            (row, col)
+            for row in range(9)
+            for col in range(5, 9)
+        }
+        obstacle_in_blast = (3, 4)
+        trail_wall = {
+            (row, 4)
+            for row in range(9)
+            if (row, 4) != obstacle_in_blast
+        }
+        obstacles = {
+            (row, col)
+            for row in range(9)
+            for col in range(9)
+            if (row, col) not in pocket | open_room | trail_wall
+        }
+        obstacles.add(obstacle_in_blast)
+        state = make_state(
+            pos=pos,
+            opp=(8, 8),
+            obstacles=obstacles,
+            trails=trail_wall,
+            has_bomb=True,
+        )
+
+        action = choose_bomb_action(state)
+
+        self.assertEqual(action, place_bomb(2))
+        self.assertIn(obstacle_in_blast, state.board.obstacles)
+
+    def test_long_hidden_opponent_discounts_unvisited_region(self):
+        state = make_state(pos=(4, 4), opp=None, t=6)
+
+        recent_score, recent = candidate_score(state, (4, 3), None, unseen_turns=3)
+        hidden_score, hidden = candidate_score(state, (4, 3), None, unseen_turns=4)
+
+        self.assertGreater(recent["region"], hidden["region"])
+        self.assertGreater(recent_score, hidden_score)
+
     def test_bomb_square_is_blocked_and_blast_removed_trails(self):
         state = make_state(
             pos=(4, 4),
@@ -176,6 +224,44 @@ class BombTests(unittest.TestCase):
         )
         self.assertIn((4, 4), blast_cells((4, 4)))
         self.assertNotIn((4, 4), state.board.obstacles)
+
+
+class LookaheadTests(unittest.TestCase):
+    def test_second_ply_detects_forced_loss_when_only_opponent_can_move(self):
+        own_pos = (0, 0)
+        opponent_pos = (8, 8)
+        only_opponent_move = (7, 8)
+        obstacles = {
+            (row, col)
+            for row in range(9)
+            for col in range(9)
+            if (row, col) not in {own_pos, opponent_pos, only_opponent_move}
+        }
+        state = make_state(
+            pos=own_pos,
+            opp=opponent_pos,
+            obstacles=obstacles,
+        )
+        blocked = obstacles | {own_pos, opponent_pos}
+
+        score = _second_ply_minimax(
+            state,
+            own_pos,
+            opponent_pos,
+            blocked,
+            monotonic() + 1.0,
+        )
+
+        self.assertEqual(score, -10_000.0)
+
+    def test_visible_opponent_uses_bounded_two_ply_search(self):
+        state = make_state(pos=(4, 4), opp=(4, 6))
+        match_state = {}
+
+        action = choose_action(state, match_state)
+
+        self.assertIn(action.dir, state.board.legal_moves())
+        self.assertEqual(match_state["last_reason"], "joint_two_ply")
 
 
 class FallbackTests(unittest.TestCase):

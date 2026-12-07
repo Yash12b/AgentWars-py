@@ -22,9 +22,17 @@ implementation is in `strategy.py`; `client/` is not modified.
   bound the joint-action workload. Long-hidden beliefs are limited to the
   connected component reachable from the last-seen position through known
   traversable cells, without treating our current tile as traversable.
+- After the opponent has been unseen for four or more turns, values
+  unvisited cells in the reachable region at 75% of a visited cell to reduce
+  optimism about unknown terrain.
 - Resolves same-destination collisions by leaving both agents at their
   start-of-turn positions and blocking the shared destination; successful
   joint moves trail both departure cells.
+- For the three highest-ranked candidates against a visible opponent, runs a
+  deadline-bounded adversarial movement continuation for one more simultaneous
+  turn. It branches over both players' moves and models collision/trail rules;
+  it does not simulate future bomb placement or pickup events. The continuation
+  is skipped when a pickup, held bomb, or active bomb is present.
 - Applies a 450 ms internal cutoff, leaving additional SDK and network margin
   below the 3000 ms deadline. If the per-turn deadline is omitted, the timeout
   from match setup is used but capped at 3000 ms. If no time budget remains, it
@@ -40,9 +48,12 @@ Bomb placement is only considered when it has a clear tactical value. The
 strategy searches for a self-avoiding route that leaves the 3x3 blast before
 detonation, and rejects placement if a visible opponent can also escape by the
 selected countdown. It prefers the shortest fuse that traps the opponent while
-leaving the owner a safe route. It does not use a bomb against a hidden
-opponent. When evaluating a currently active bomb, the strategy respects the
-known detonation turn or models the remaining possible hidden fuses.
+leaving the owner a safe route. It can also clear a trail choke if the player
+is in a small pocket, the blast opens a substantially larger region, and a
+safe escape route exists. Fixed obstacles are never treated as blast-cleared.
+It does not use a bomb against a hidden opponent. When evaluating a currently
+active bomb, the strategy respects the known detonation turn or models the
+remaining possible hidden fuses.
 
 ## Validation harness
 
@@ -60,8 +71,9 @@ server, and the simulator's rules still require event-server verification.
 The benchmark runs 1,000 total games across eight local opponent policies.
 Its results are simulator-only and do not establish tournament win rates.
 
-The decision search uses bounded spatial area and joint action enumeration;
-it does not use MCTS, minimax tree search, or learned inference.
+The decision search uses bounded spatial area and joint action enumeration,
+with a one-turn movement minimax continuation for a small visible-opponent
+candidate set. It does not use MCTS or learned inference.
 
 ## Run
 
