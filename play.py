@@ -38,6 +38,7 @@ from client import (
     place_bomb,
     run_agent,
 )
+from strategy import choose_action
 
 # Persistent state shared across all matches in a session.
 tournament_state: dict[str, Any] = {
@@ -56,7 +57,16 @@ def setup_match(
     return {
         "match_id": start.match_id,
         "you": start.you,
-        "rng": random.Random(),
+        "pos": start.pos,
+        "opp_start": start.opp_start,
+        "obstacles": list(start.obstacles),
+        "turn_timeout_ms": start.turn_timeout_ms,
+        "rng": random.Random(start.match_id.__hash__()),
+        "opp_last_seen_turn": 0,
+        "own_bomb_placed_turn": None,
+        "own_bomb_countdown": None,
+        "last_reason": "fallback",
+        "last_score": None,
     }
 
 
@@ -66,18 +76,20 @@ def on_turn(
     tournament_state: dict[str, Any],
 ) -> Action:
     """Called each turn. Return `move(direction)` or `place_bomb(countdown)`."""
-    legal = state.board.legal_moves()
-    if not legal:
+    if state.opp is not None:
+        match_state["opp_last_seen_turn"] = state.t
+    cutoff_ms = max(100.0, min(450.0, state.deadline_ms - 200.0))
+    try:
+        action = choose_action(state, match_state, cutoff_ms)
+    except Exception:
+        legal = state.board.legal_moves()
+        if legal:
+            return move(legal[0])
         return move("N")
-
-    """ Example bomb usage:
-    if state.has_bomb:
-        return place_bomb(3)
-    """
-    _ = place_bomb
-
-    chosen = match_state["rng"].choice(legal)
-    return move(chosen)  # type: ignore[arg-type]
+    if action.kind == "BOMB":
+        match_state["own_bomb_placed_turn"] = state.t
+        match_state["own_bomb_countdown"] = action.cd
+    return action
 
 
 def on_match_end(
